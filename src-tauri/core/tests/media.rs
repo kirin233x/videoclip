@@ -103,10 +103,41 @@ fn library_roundtrip_and_export() {
     assert_eq!(s[1].mean, 700.0);
 
     let out = dir.join("out.xlsx");
-    assert_eq!(export::export_xlsx(&lib, None, 480, &out).unwrap(), 3);
+    assert_eq!(export::export_xlsx(&lib, None, None, 480, &out).unwrap(), 3);
     assert!(std::fs::metadata(&out).unwrap().len() > 1000);
     let only = vec!["r1".to_string()];
-    assert_eq!(export::export_xlsx(&lib, Some(&only), 480, &dir.join("one.xlsx")).unwrap(), 1);
+    assert_eq!(export::export_xlsx(&lib, Some(&only), None, 480, &dir.join("one.xlsx")).unwrap(), 1);
+}
+
+#[test]
+fn group_summary() {
+    let mut lib = Library { version: 1, ..Default::default() };
+    for (i, g) in ["优化前", "优化后", "", "优化前", "优化后"].iter().enumerate() {
+        lib.videos.push(VideoEntry { id: format!("v{i}"), name: format!("{i}.mp4"), group: g.to_string(), ..Default::default() });
+    }
+    let ms = [1000.0, 800.0, 500.0, 1200.0, 700.0];
+    lib.records = ms
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| Record {
+            id: format!("r{i}"),
+            video_id: format!("v{i}"),
+            label: "冷启动".into(),
+            end_ms: d,
+            created_at: i as i64,
+            ..Default::default()
+        })
+        .collect();
+    let recs = export::ordered_records(&lib, None);
+    assert_eq!(export::group_order(&lib, &recs), ["优化前", "优化后", "未分组"]);
+    let g = export::summary_by_group(&lib, &recs);
+    assert_eq!(g.len(), 3);
+    assert_eq!((g[0].group.as_str(), g[0].summary.count, g[0].summary.mean), ("优化前", 2, 1100.0));
+    assert_eq!((g[1].group.as_str(), g[1].summary.mean), ("优化后", 750.0));
+    assert_eq!((g[2].group.as_str(), g[2].summary.mean), ("未分组", 500.0));
+    let dir = std::env::temp_dir().join("videoclip-test-export");
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(export::export_xlsx(&lib, None, Some("优化后"), 480, &dir.join("groups.xlsx")).unwrap(), 5);
 }
 
 /// 采样表：每个采样的位置和 ffprobe 一致，帧序号和 probe 的 pts 一一对应

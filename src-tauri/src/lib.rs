@@ -62,10 +62,8 @@ async fn read_span(path: String, offset: u64, len: u64) -> CmdResult<tauri::ipc:
     if !EXTS.contains(&ext.as_str()) {
         return Err("只能读取视频文件".into());
     }
-    let bytes = tauri::async_runtime::spawn_blocking(move || media::read_span(Path::new(&path), offset, len))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
+    let bytes =
+        tauri::async_runtime::spawn_blocking(move || media::read_span(Path::new(&path), offset, len)).await.map_err(err)?.map_err(err)?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -104,11 +102,19 @@ async fn transcode_video(app: AppHandle, path: String) -> CmdResult<String> {
 }
 
 #[tauri::command]
-async fn export_xlsx(library: Library, ids: Option<Vec<String>>, tz_offset_min: i32, path: String) -> CmdResult<usize> {
-    tauri::async_runtime::spawn_blocking(move || export::export_xlsx(&library, ids.as_deref(), tz_offset_min, Path::new(&path)))
-        .await
-        .map_err(err)?
-        .map_err(err)
+async fn export_xlsx(
+    library: Library,
+    ids: Option<Vec<String>>,
+    baseline: Option<String>,
+    tz_offset_min: i32,
+    path: String,
+) -> CmdResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export::export_xlsx(&library, ids.as_deref(), baseline.as_deref(), tz_offset_min, Path::new(&path))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

@@ -83,6 +83,8 @@ export function stats(values: number[]): Stat | null {
 }
 
 export const UNNAMED = "未命名";
+export const UNGROUPED = "未分组";
+export const groupOf = (g?: string | null) => (g ?? "").trim() || UNGROUPED;
 export const labelOf = (l: string) => l.trim() || UNNAMED;
 
 /** 标签的颜色（同一个标签在全 App 里颜色固定） */

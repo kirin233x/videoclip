@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, Crosshair, FilePlus2, Film, Monitor, Moon, Sun, TableProperties, X } from "lucide-react";
-import { onFileDrop, pickVideos, Theme } from "./api";
-import { ToastProvider } from "./components/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, ChevronRight, Crosshair, FilePlus2, Film, FolderOpen, Layers, Monitor, Moon, Sun, TableProperties, Trash2, X } from "lucide-react";
+import { onFileDrop, pickVideos, revealFile, Theme, VideoEntry } from "./api";
+import GroupDialog from "./components/GroupDialog";
+import { Menu, MenuItem, ToastProvider } from "./components/ui";
 import { StoreProvider, useStore } from "./store";
 import MeasurePage from "./pages/Measure";
 import RecordsPage from "./pages/Records";
-import { fmtSec } from "./utils";
+import { fmtSec, isMac, UNGROUPED } from "./utils";
 
 function useSystemDark() {
   const [dark, setDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
@@ -31,6 +32,78 @@ function Sidebar() {
     { v: "light", icon: <Sun size={14} />, title: "浅色" },
     { v: "dark", icon: <Moon size={14} />, title: "深色" },
   ];
+
+  // 多选（Ctrl/⌘ 点击、Shift 连选）和分组
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const anchorId = useRef<string | null>(null);
+  const [ctx, setCtx] = useState<{ anchor: HTMLElement; ids: string[] } | null>(null);
+  const [groupFor, setGroupFor] = useState<string[] | null>(null);
+  const [folded, setFolded] = useState<Set<string>>(new Set());
+  const toggleFold = (g: string) =>
+    setFolded((f) => {
+      const n = new Set(f);
+      if (n.has(g)) n.delete(g);
+      else n.add(g);
+      return n;
+    });
+
+  const sections = useMemo(() => {
+    if (!s.groups.length) return [{ name: null as string | null, videos: s.videoOrder }];
+    const out: { name: string | null; videos: VideoEntry[] }[] = [];
+    for (const v of s.videoOrder) {
+      const g = (v.group ?? "").trim() || UNGROUPED;
+      if (out[out.length - 1]?.name !== g) out.push({ name: g, videos: [] });
+      out[out.length - 1].videos.push(v);
+    }
+    return out;
+  }, [s.groups, s.videoOrder]);
+
+  const clickVideo = (v: VideoEntry, e: React.MouseEvent) => {
+    if (e.metaKey || e.ctrlKey) {
+      setPicked((p) => {
+        const n = new Set(p.size ? p : s.selectedId ? [s.selectedId] : []);
+        if (n.has(v.id)) n.delete(v.id);
+        else n.add(v.id);
+        return n;
+      });
+      anchorId.current = v.id;
+      return;
+    }
+    if (e.shiftKey) {
+      const order = s.videoOrder.map((x) => x.id);
+      const a = order.indexOf(anchorId.current ?? s.selectedId ?? v.id);
+      const b = order.indexOf(v.id);
+      setPicked(new Set(order.slice(Math.min(a, b), Math.max(a, b) + 1)));
+      return;
+    }
+    anchorId.current = v.id;
+    setPicked(new Set());
+    s.select(v.id);
+    s.setRoute("measure");
+  };
+
+  const ctxItems = (ids: string[]): MenuItem[] => {
+    const one = ids.length === 1 ? s.lib.videos.find((x) => x.id === ids[0]) : null;
+    const items: MenuItem[] = [{ label: ids.length > 1 ? `设置 ${ids.length} 个视频的分组…` : "设置分组…", icon: <Layers size={15} />, onClick: () => setGroupFor(ids) }];
+    for (const g of s.groups.slice(0, 6)) {
+      items.push({ label: `移到「${g}」`, icon: <span style={{ width: 15 }} />, onClick: () => (s.setVideoGroup(ids, g), setPicked(new Set())) });
+    }
+    if (ids.some((id) => s.lib.videos.find((x) => x.id === id)?.group)) {
+      items.push({ label: "移出分组", icon: <span style={{ width: 15 }} />, onClick: () => (s.setVideoGroup(ids, ""), setPicked(new Set())) });
+    }
+    items.push("sep");
+    if (one) items.push({ label: isMac ? "在访达中显示" : "在资源管理器中显示", icon: <FolderOpen size={15} />, onClick: () => revealFile(one.path) });
+    items.push({
+      label: ids.length > 1 ? `从列表移除 ${ids.length} 个视频` : "从列表移除",
+      icon: <Trash2 size={15} />,
+      danger: true,
+      onClick: () => {
+        ids.forEach((id) => s.removeVideo(id));
+        setPicked(new Set());
+      },
+    });
+    return items;
+  };
 
   return (
     <aside className="sidebar">
@@ -61,53 +134,56 @@ function Sidebar() {
         <span>视频</span>
         <span className="sidebar-count">{s.lib.videos.length || ""}</span>
       </div>
+      {picked.size > 1 && (
+        <div className="sidebar-hint">
+          已选 {picked.size} 个视频
+          <button onClick={() => setGroupFor([...picked])}>设置分组</button>
+          <button onClick={() => setPicked(new Set())}>取消</button>
+        </div>
+      )}
       <div className="video-list">
         {s.lib.videos.length === 0 && <div className="video-list-empty">还没有视频，拖进窗口或点下面的按钮导入</div>}
-        {s.lib.videos.map((v) => {
-          const p = s.probes[v.id];
-          const active = v.id === s.selectedId && s.route === "measure";
-          return (
-            <div
-              key={v.id}
-              className={`video-item ${active ? "active" : ""}`}
-              onClick={() => {
-                s.select(v.id);
-                s.setRoute("measure");
-              }}
-              title={v.path}
-            >
-              <div className={`video-thumb ${p?.status === "error" ? "error" : ""}`}>
-                {p?.status === "error" ? <AlertCircle size={15} /> : <Film size={15} />}
-              </div>
-              <div className="video-text">
-                <div className="video-name">{v.name}</div>
-                <div className="video-sub">
-                  {p?.status === "ready" && p.info ? (
-                    <>
-                      {fmtSec(p.info.duration)} · {Math.round(p.info.avgFps)} fps · {p.info.codecName}
-                    </>
-                  ) : p?.status === "error" ? (
-                    <span className="err">无法读取</span>
-                  ) : (
-                    "读取中…"
-                  )}
-                </div>
-              </div>
-              {counts[v.id] ? <span className="video-count">{counts[v.id]}</span> : null}
-              <button
-                className="video-remove"
-                title="从列表移除（不会删除文件）"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  s.removeVideo(v.id);
-                }}
-              >
-                <X size={13} />
+        {sections.map((sec) => (
+          <div key={sec.name ?? ""}>
+            {sec.name !== null && (
+              <button className="group-head" onClick={() => toggleFold(sec.name!)} title="展开 / 收起">
+                <ChevronRight size={13} className={`chev ${folded.has(sec.name) ? "" : "open"}`} />
+                {sec.name === UNGROUPED ? <span>{UNGROUPED}</span> : <><Layers size={12} /><span>{sec.name}</span></>}
+                <span className="group-count">{sec.videos.length}</span>
               </button>
-            </div>
-          );
-        })}
+            )}
+            {!(sec.name !== null && folded.has(sec.name)) &&
+              sec.videos.map((v) => (
+                <VideoItem
+                  key={v.id}
+                  v={v}
+                  count={counts[v.id] ?? 0}
+                  picked={picked.size > 1 && picked.has(v.id)}
+                  onClick={(e) => clickVideo(v, e)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    if (!picked.has(v.id)) setPicked(new Set([v.id]));
+                    const ids = picked.has(v.id) && picked.size > 1 ? [...picked] : [v.id];
+                    const x = e.clientX;
+                    const y = e.clientY;
+                    const anchor = { getBoundingClientRect: () => ({ right: x + 190, bottom: y - 6, left: x, top: y }) } as unknown as HTMLElement;
+                    setCtx({ anchor, ids });
+                  }}
+                />
+              ))}
+          </div>
+        ))}
       </div>
+      {ctx && <Menu anchor={ctx.anchor} onClose={() => setCtx(null)} items={ctxItems(ctx.ids)} />}
+      {groupFor && (
+        <GroupDialog
+          ids={groupFor}
+          onClose={() => {
+            setGroupFor(null);
+            setPicked(new Set());
+          }}
+        />
+      )}
 
       <div className="sidebar-footer">
         <button className="btn btn-soft btn-block" onClick={async () => s.importPaths(await pickVideos())}>
@@ -128,6 +204,56 @@ function Sidebar() {
         </div>
       </div>
     </aside>
+  );
+}
+
+function VideoItem(props: {
+  v: VideoEntry;
+  count: number;
+  picked: boolean;
+  onClick: (e: React.MouseEvent) => void;
+  onContextMenu: (e: React.MouseEvent) => void;
+}) {
+  const s = useStore();
+  const { v } = props;
+  const p = s.probes[v.id];
+  const active = v.id === s.selectedId && s.route === "measure";
+  return (
+    <div
+      className={`video-item ${active ? "active" : ""} ${props.picked ? "picked" : ""}`}
+      onClick={props.onClick}
+      onContextMenu={props.onContextMenu}
+      title={v.path + "\n右键：设置分组；Ctrl/⌘ 或 Shift 点击可多选"}
+    >
+      <div className={`video-thumb ${p?.status === "error" ? "error" : ""}`}>
+        {p?.status === "error" ? <AlertCircle size={15} /> : <Film size={15} />}
+      </div>
+      <div className="video-text">
+        <div className="video-name">{v.name}</div>
+        <div className="video-sub">
+          {p?.status === "ready" && p.info ? (
+            <>
+              {fmtSec(p.info.duration)} · {Math.round(p.info.avgFps)} fps · {p.info.codecName}
+            </>
+          ) : p?.status === "error" ? (
+            <span className="err">无法读取</span>
+          ) : (
+            "读取中…"
+          )}
+        </div>
+      </div>
+      {props.count ? <span className="video-count">{props.count}</span> : null}
+      <button
+        className="video-remove"
+        title="从列表移除（不会删除文件）"
+        onClick={(e) => {
+          e.stopPropagation();
+          s.removeVideo(v.id);
+        }}
+      >
+        <X size={13} />
+      </button>
+    </div>
   );
 }
 

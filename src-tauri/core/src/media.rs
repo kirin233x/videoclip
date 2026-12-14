@@ -47,9 +47,7 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
         Ok(t) => Ok(finish(path, meta.len(), t, "container")),
         Err(container_err) => match probe_ffprobe(path) {
             Ok(t) => Ok(finish(path, meta.len(), t, "ffprobe")),
-            Err(ff_err) => Err(anyhow!(
-                "无法读取视频帧时间：{container_err}（ffprobe：{ff_err}）"
-            )),
+            Err(ff_err) => Err(anyhow!("无法读取视频帧时间：{container_err}（ffprobe：{ff_err}）")),
         },
     }
 }
@@ -375,7 +373,13 @@ fn sample_locations(stbl: &[u8], total: usize) -> Result<Vec<(u64, u32, bool)>> 
     if count != total {
         bail!("采样数不一致");
     }
-    let size_of = |i: usize| -> Result<u32> { if fixed != 0 { Ok(fixed) } else { be_u32(stsz, 12 + i * 4) } };
+    let size_of = |i: usize| -> Result<u32> {
+        if fixed != 0 {
+            Ok(fixed)
+        } else {
+            be_u32(stsz, 12 + i * 4)
+        }
+    };
 
     let chunk_offsets: Vec<u64> = if let Some(stco) = child(stbl, b"stco")? {
         (0..be_u32(stco, 4)? as usize).map(|i| be_u32(stco, 8 + i * 4).map(|v| v as u64)).collect::<Result<_>>()?
@@ -490,7 +494,11 @@ pub fn sample_table(path: &Path) -> Result<SampleTable> {
                 return -1;
             }
             let i = info.pts.partition_point(|x| *x < p - 1e-9);
-            if i < info.pts.len() && (info.pts[i] - p).abs() < 1e-6 { i as i64 } else { -1 }
+            if i < info.pts.len() && (info.pts[i] - p).abs() < 1e-6 {
+                i as i64
+            } else {
+                -1
+            }
         })
         .collect();
     Ok(SampleTable {
@@ -522,9 +530,7 @@ pub fn read_span(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
 /// 在 PATH 和常见安装位置里找 ffmpeg / ffprobe
 pub fn find_tool(name: &str) -> Option<std::path::PathBuf> {
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     // 从 Finder 启动的 macOS 应用拿不到终端里的 PATH，补上 Homebrew 的目录
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         dirs.push(d.into());

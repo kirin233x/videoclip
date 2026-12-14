@@ -12,6 +12,7 @@ import {
   FilePlus2,
   FolderOpen,
   Keyboard,
+  Layers,
   MoreHorizontal,
   Pause,
   Play,
@@ -22,12 +23,13 @@ import {
   X,
 } from "lucide-react";
 import { api, fileSrc, MeasureRecord, pickVideo, pickVideos, revealFile, VideoEntry } from "../api";
-import Timeline from "../components/Timeline";
+import Timeline, { MarkRef, sameMark } from "../components/Timeline";
 import { Kbd, Menu, MenuItem, Spinner, useToast } from "../components/ui";
 import { drawFrame, FrameDecoder } from "../decoder";
 import { useFramePlayer } from "../player";
 import { ProbeState, useStore } from "../store";
 import { fmt1, fmtClock, fmtInt, fmtSize, isMac, labelColor, labelOf, splitMs } from "../utils";
+import GroupDialog from "../components/GroupDialog";
 
 export default function MeasurePage() {
   const s = useStore();
@@ -209,10 +211,30 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
 
   const marks = s.marks[video.id] ?? { start: null, end: null };
   const { start, end } = marks;
+  /** 选中的标记点（可拖动、Delete 删除） */
+  const [selRaw, setSel] = useState<MarkRef | null>(null);
+  /** 正在拖动的标记点和它临时所在的帧 */
+  const [drag, setDrag] = useState<{ m: MarkRef; frame: number } | null>(null);
+  const [groupOpen, setGroupOpen] = useState(false);
   const records = useMemo(
     () => s.lib.records.filter((r) => r.videoId === video.id).sort((a, b) => a.createdAt - b.createdAt),
     [s.lib.records, video.id],
   );
+
+  // 选中的标记点被删掉/记录被删掉后自动失效
+  const sel: MarkRef | null =
+    selRaw && (selRaw.kind === "pending" ? marks[selRaw.which] !== null : records.some((r) => r.id === selRaw.id)) ? selRaw : null;
+
+  // 拖动中：时间轴先显示拖到的位置，松手再写入
+  const viewStart = drag?.m.kind === "pending" && drag.m.which === "start" ? drag.frame : start;
+  const viewEnd = drag?.m.kind === "pending" && drag.m.which === "end" ? drag.frame : end;
+  const viewRecords = useMemo(() => {
+    const d = drag;
+    if (!d || d.m.kind !== "rec") return records;
+    const id = d.m.id;
+    const key = d.m.which === "start" ? "startFrame" : "endFrame";
+    return records.map((r) => (r.id === id ? { ...r, [key]: d.frame } : r));
+  }, [records, drag]);
 
   const [label, setLabel] = useState(() => s.lib.labels[0] ?? "");
   const [note, setNote] = useState("");
@@ -244,6 +266,73 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
   const setStart = useCallback(() => s.setMarks(video.id, { start: cur }), [s, video.id, cur]);
   const setEnd = useCallback(() => s.setMarks(video.id, { end: cur }), [s, video.id, cur]);
   const clearMarks = useCallback(() => s.setMarks(video.id, { start: null, end: null }), [s, video.id]);
+
+  /** 把标记点移到某一帧，返回移动后的标记（已记录的区间起终点可能互换） */
+  const moveMark = useCallback(
+    (m: MarkRef, frame: number): MarkRef | null => {
+      const f = Math.max(0, Math.min(count - 1, frame));
+      if (m.kind === "pending") {
+        s.setMarks(video.id, { [m.which]: f });
+        return m;
+      }
+      const r = records.find((x) => x.id === m.id);
+      if (!r) return null;
+      const other = m.which === "start" ? r.endFrame : r.startFrame;
+      if (other === f) {
+        toast("起点和终点不能是同一帧", { error: true });
+        return m;
+      }
+      const a = Math.min(f, other);
+      const b = Math.max(f, other);
+      s.updateRecord(r.id, { startFrame: a, endFrame: b, startMs: msOf(a), endMs: msOf(b) });
+      return { ...m, which: f === a ? "start" : "end" };
+    },
+    [count, s, video.id, records, msOf, toast],
+  );
+
+  const pickMark = useCallback(
+    (m: MarkRef) => {
+      setSel(m);
+      if (m.kind === "rec") {
+        setActiveRec(m.id);
+        const r = records.find((x) => x.id === m.id);
+        if (r) seek(m.which === "start" ? r.startFrame : r.endFrame);
+      } else {
+        const f = marks[m.which];
+        if (f !== null) seek(f);
+      }
+    },
+    [records, marks, seek],
+  );
+
+  const dragMark = useCallback(
+    (m: MarkRef, frame: number, drop: boolean) => {
+      seek(frame);
+      if (!drop) {
+        setDrag({ m, frame });
+        return;
+      }
+      setDrag(null);
+      const moved = moveMark(m, frame);
+      if (moved) setSel(moved);
+    },
+    [seek, moveMark],
+  );
+
+  /** 删除选中的标记点：待配对的标记直接清掉；已记录区间的起点/终点会删除整条记录（可撤销） */
+  const deleteMark = useCallback(
+    (m: MarkRef | null) => {
+      if (!m) return false;
+      if (m.kind === "pending") s.setMarks(video.id, { [m.which]: null });
+      else {
+        if (activeRec === m.id) setActiveRec(null);
+        s.deleteRecords([m.id]);
+      }
+      setSel(null);
+      return true;
+    },
+    [s, video.id, activeRec],
+  );
 
   const record = useCallback(() => {
     if (start === null) {
@@ -306,7 +395,7 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
 
   const goVideo = useCallback(
     (d: number) => {
-      const vs = s.lib.videos;
+      const vs = s.videoOrder;
       const i = vs.findIndex((v) => v.id === video.id);
       const n = vs[i + d];
       if (n) s.select(n.id);
@@ -332,7 +421,18 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
       const k = e.key;
       const big = e.shiftKey ? 10 : 1;
       let handled = true;
-      if (k === "ArrowRight" || k === "." || k === "d" || k === "D") step(big);
+      if (e.altKey && sel && (k === "ArrowLeft" || k === "ArrowRight")) {
+        // Alt + 方向键：微调选中的标记点
+        const r = sel.kind === "rec" ? records.find((x) => x.id === sel.id) : null;
+        const f = sel.kind === "pending" ? marks[sel.which] : r ? (sel.which === "start" ? r.startFrame : r.endFrame) : null;
+        if (f !== null) {
+          const to = Math.max(0, Math.min(count - 1, f + (k === "ArrowRight" ? big : -big)));
+          const moved = moveMark(sel, to);
+          if (moved) setSel(moved);
+          seek(to);
+        }
+      } else if (k === "Delete" || k === "Backspace") handled = deleteMark(sel);
+      else if (k === "ArrowRight" || k === "." || k === "d" || k === "D") step(big);
       else if (k === "ArrowLeft" || k === "," || k === "a" || k === "A") step(-big);
       else if (k === " ") toggle();
       else if (k === "s" || k === "S" || k === "[") setStart();
@@ -342,7 +442,10 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
       else if (k === "End") seek(count - 1);
       else if (k === "ArrowUp") goVideo(-1);
       else if (k === "ArrowDown") goVideo(1);
-      else if (k === "Escape") clearMarks();
+      else if (k === "Escape") {
+        if (sel) setSel(null);
+        else clearMarks();
+      }
       else if (k === "l" || k === "L") labelRef.current?.focus();
       else if (k === "q" || k === "Q") jumpMarker(-1);
       else if (k === "w" || k === "W") jumpMarker(1);
@@ -352,7 +455,45 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [step, toggle, setStart, setEnd, record, seek, count, goVideo, clearMarks, jumpMarker, s.lib.labels]);
+  }, [step, toggle, setStart, setEnd, record, seek, count, goVideo, clearMarks, jumpMarker, s.lib.labels, sel, records, marks, moveMark, deleteMark]);
+
+  // ------------------------------------------------------------ 滚轮逐帧
+  // 在画面或时间轴上滚动：向下/向右 = 下一帧，按住 Shift 一次 10 帧。
+  // 鼠标滚轮一格走一帧；触控板的连续小位移累计到一定距离再走一帧。
+  const playerRef = useRef<HTMLElement>(null);
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  useEffect(() => {
+    const el = playerRef.current;
+    if (!el) return;
+    let acc = 0;
+    let last = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) return;
+      if ((e.target as HTMLElement).closest(".controls")) return;
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      const d = (Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX) * unit;
+      if (!d) return;
+      const now = performance.now();
+      if (now - last > 250 || Math.sign(d) !== Math.sign(acc)) acc = 0;
+      last = now;
+      const n = e.shiftKey ? 10 : 1;
+      if (Math.abs(d) >= 50) {
+        acc = 0;
+        stepRef.current(Math.sign(d) * n);
+        return;
+      }
+      acc += d;
+      const k = Math.trunc(acc / 24);
+      if (k) {
+        acc -= k * 24;
+        stepRef.current(k * n);
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   // ------------------------------------------------------------ 转码
   const transcode = async () => {
@@ -378,6 +519,7 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
           disabled: !s.tools?.ffmpeg || transcoding,
           onClick: transcode,
         },
+    { label: "设置分组…", icon: <Layers size={15} />, onClick: () => setGroupOpen(true) },
     { label: "重新读取", icon: <RefreshCw size={15} />, onClick: () => s.reprobe(video) },
     "sep",
     { label: "从列表移除", icon: <Trash2 size={15} />, danger: true, onClick: () => s.removeVideo(video.id) },
@@ -411,6 +553,10 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
             <span className="chip">{info.codecName}</span>
             <span className="chip faint">{fmtSize(info.size)}</span>
             {video.playPath && <span className="chip accent">转码显示</span>}
+            <button className={`chip chip-btn ${video.group ? "group" : "faint"}`} onClick={() => setGroupOpen(true)} title="设置分组，用于在记录汇总里对比">
+              <Layers size={12} />
+              {video.group || "未分组"}
+            </button>
             {!sameCount && <span className="chip warn">转码后帧数不一致，按转码文件计时</span>}
           </div>
         </div>
@@ -420,11 +566,12 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
           </button>
         </div>
         {menu && <Menu anchor={menu} onClose={() => setMenu(null)} items={menuItems} />}
+        {groupOpen && <GroupDialog ids={[video.id]} onClose={() => setGroupOpen(false)} />}
       </header>
 
       <div className="m-body">
         {/* ---------------------------------------------------- 播放器 */}
-        <section className="player panel">
+        <section className="player panel" ref={playerRef}>
           <div className="stage" data-shown-frame={showCanvas ? canvasFrame : player.videoFrame} data-decoder={decoderOn ? "webcodecs" : "video"}>
             <video ref={videoRef} src={src} preload="auto" muted playsInline disablePictureInPicture />
             <canvas ref={canvasRef} className="stage-canvas" style={{ visibility: showCanvas ? "visible" : "hidden" }} />
@@ -451,6 +598,7 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
                   <Flag size={12} /> 终点
                 </span>
               )}
+              {sel && <SelPill sel={sel} records={records} />}
               {recHits.slice(0, 3).map(({ r, kind }) => (
                 <span key={r.id + kind} className="pill pill-rec">
                   <i style={{ background: labelColor(r.label) }} />
@@ -479,12 +627,16 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
           <Timeline
             pts={measurePts}
             cur={cur}
-            start={start}
-            end={end}
-            records={records}
+            start={viewStart}
+            end={viewEnd}
+            records={viewRecords}
             activeId={activeRec}
             onSeek={seek}
             onRecordClick={openRecord}
+            selected={sel}
+            onMarkPick={pickMark}
+            onMarkDrag={dragMark}
+            onTrackDown={() => setSel(null)}
           />
 
           <div className="controls">
@@ -568,28 +720,41 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
                     : "按 S 标记起点，按 E 标记终点"}
             </div>
             <div className="mc-points">
-              <button className={`mc-point ${atStart ? "here" : ""}`} disabled={start === null} onClick={() => start !== null && seek(start)} title="跳到这个起点">
-                <span className="mc-point-k">起点</span>
-                {start !== null ? (
-                  <>
-                    <b>第 {fmtInt(start + 1)} 帧</b>
-                    <i>{fmt1(msOf(start))} ms</i>
-                  </>
-                ) : (
-                  <b className="dim">未标记</b>
-                )}
-              </button>
-              <button className={`mc-point ${atEnd ? "here" : ""}`} disabled={end === null} onClick={() => end !== null && seek(end)} title="跳到这个终点">
-                <span className="mc-point-k">终点</span>
-                {end !== null ? (
-                  <>
-                    <b>第 {fmtInt(end + 1)} 帧</b>
-                    <i>{fmt1(msOf(end))} ms</i>
-                  </>
-                ) : (
-                  <b className="dim">未标记</b>
-                )}
-              </button>
+              {(["start", "end"] as const).map((which) => {
+                const f = which === "start" ? start : end;
+                const m: MarkRef = { kind: "pending", which };
+                const name = which === "start" ? "起点" : "终点";
+                return (
+                  <button
+                    key={which}
+                    className={`mc-point ${f !== null && f === cur ? "here" : ""} ${sameMark(sel, m) ? "selected" : ""}`}
+                    disabled={f === null}
+                    onClick={() => f !== null && pickMark(m)}
+                    title={`跳到这个${name}并选中（可在时间轴上拖动，Delete 删除）`}
+                  >
+                    <span className="mc-point-k">{name}</span>
+                    {f !== null ? (
+                      <>
+                        <b>第 {fmtInt(f + 1)} 帧</b>
+                        <i>{fmt1(msOf(f))} ms</i>
+                        <span
+                          className="mc-point-del"
+                          role="button"
+                          title={`删除${name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteMark(m);
+                          }}
+                        >
+                          <X size={12} />
+                        </span>
+                      </>
+                    ) : (
+                      <b className="dim">未标记</b>
+                    )}
+                  </button>
+                );
+              })}
             </div>
             <div className="mc-actions">
               <button onClick={setStart}>
@@ -690,6 +855,14 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
                 <span>当前帧设为终点</span>
                 <Kbd>Enter</Kbd>
                 <span>记录这一对（没有终点时记录到当前帧），记录后标记清空</span>
+                <Kbd>滚轮</Kbd>
+                <span>在画面或时间轴上滚动逐帧移动（Shift 一次 10 帧）</span>
+                <Kbd>拖动</Kbd>
+                <span>点中时间轴上的起点/终点选中它，拖动调整位置</span>
+                <Kbd>Alt ← →</Kbd>
+                <span>微调选中的标记点（Shift 一次 10 帧）</span>
+                <Kbd>Delete</Kbd>
+                <span>删除选中的标记点；已记录区间的起点/终点会删除整条记录（可撤销）</span>
                 <Kbd>Q W</Kbd>
                 <span>跳到上一个 / 下一个标记点（含已记录的）</span>
                 <Kbd>1–9</Kbd>
@@ -699,13 +872,25 @@ function Workspace({ video, probe }: { video: VideoEntry; probe: ProbeState }) {
                 <Kbd>↑ ↓</Kbd>
                 <span>上一个 / 下一个视频</span>
                 <Kbd>Esc</Kbd>
-                <span>清除未记录的标记</span>
+                <span>取消选中；没有选中时清除未记录的标记</span>
               </div>
             )}
           </div>
         </aside>
       </div>
     </div>
+  );
+}
+
+function SelPill({ sel, records }: { sel: MarkRef; records: MeasureRecord[] }) {
+  const name = sel.which === "start" ? "起点" : "终点";
+  const r = sel.kind === "rec" ? records.find((x) => x.id === sel.id) : null;
+  return (
+    <span className="pill pill-sel">
+      已选中 {r ? `${labelOf(r.label)} · ` : ""}
+      {name}
+      <em>拖动调整 · Alt+←→ 微调 · Delete {r ? "删除记录" : "删除"}</em>
+    </span>
   );
 }
 

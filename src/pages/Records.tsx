@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
-import { Crosshair, FileSpreadsheet, Search, Trash2 } from "lucide-react";
+import { Crosshair, FileSpreadsheet, Layers, Search, Tag, Trash2 } from "lucide-react";
 import { api, inTauri, MeasureRecord, openFile, pickSavePath } from "../api";
 import { Spinner, useToast } from "../components/ui";
 import { useStore } from "../store";
-import { fmt1, fmtDate, fmtInt, labelColor, labelOf, splitMs, stats, UNNAMED } from "../utils";
+import { fmt1, fmtDate, fmtInt, groupOf, isMac, labelColor, labelOf, splitMs, Stat, stats, UNGROUPED, UNNAMED } from "../utils";
 
 function exportName() {
   const d = new Date();
@@ -17,10 +17,13 @@ export default function RecordsPage() {
   const [q, setQ] = useState("");
   const [labelFilter, setLabelFilter] = useState<string | null>(null);
   const [videoFilter, setVideoFilter] = useState<string>("");
+  const [groupFilter, setGroupFilter] = useState<string>("");
+  const [view, setView] = useState<"label" | "group">(() => (s.groups.length ? "group" : "label"));
+  const [baselineRaw, setBaseline] = useState<string>("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [exporting, setExporting] = useState(false);
 
-  const videos = useMemo(() => new Map(s.lib.videos.map((v, i) => [v.id, { v, i }])), [s.lib.videos]);
+  const videos = useMemo(() => new Map(s.videoOrder.map((v, i) => [v.id, { v, i }])), [s.videoOrder]);
 
   // 按视频顺序、再按记录时间排序（和导出的 Excel 一致）
   const all = useMemo(
@@ -45,11 +48,12 @@ export default function RecordsPage() {
     return all.filter((r) => {
       if (labelFilter !== null && labelOf(r.label) !== labelFilter) return false;
       if (videoFilter && r.videoId !== videoFilter) return false;
+      if (groupFilter && groupOf(videos.get(r.videoId)!.v.group) !== groupFilter) return false;
       if (!kw) return true;
       const v = videos.get(r.videoId)!.v;
-      return (v.name + " " + r.label + " " + r.note).toLowerCase().includes(kw);
+      return (v.name + " " + (v.group ?? "") + " " + r.label + " " + r.note).toLowerCase().includes(kw);
     });
-  }, [all, q, labelFilter, videoFilter, videos]);
+  }, [all, q, labelFilter, videoFilter, groupFilter, videos]);
 
   const isFiltered = filtered.length !== all.length;
 
@@ -63,6 +67,42 @@ export default function RecordsPage() {
     return [...groups.entries()].map(([label, v]) => ({ label, ...stats(v)! }));
   }, [filtered]);
 
+  // ---------------------------------------------------------- 分组对比
+  const hasGroups = s.groups.length > 0;
+  /** 出现在记录里的分组，按侧栏顺序，未分组最后 */
+  const groupOrder = useMemo(() => {
+    const used = new Set(all.map((r) => r.videoId));
+    const out: string[] = [];
+    for (const v of s.videoOrder) if (used.has(v.id) && !out.includes(groupOf(v.group))) out.push(groupOf(v.group));
+    return out;
+  }, [all, s.videoOrder]);
+  const baseline = groupOrder.includes(baselineRaw) ? baselineRaw : (groupOrder.find((g) => g !== UNGROUPED) ?? "");
+
+  const compare = useMemo(() => {
+    const cell = new Map<string, { values: number[]; videos: Set<string> }>();
+    const labelOrder: string[] = [];
+    for (const r of filtered) {
+      const l = labelOf(r.label);
+      if (!labelOrder.includes(l)) labelOrder.push(l);
+      const k = l + "\u0000" + groupOf(videos.get(r.videoId)!.v.group);
+      if (!cell.has(k)) cell.set(k, { values: [], videos: new Set() });
+      const c = cell.get(k)!;
+      c.values.push(r.endMs - r.startMs);
+      c.videos.add(r.videoId);
+    }
+    return labelOrder.map((label) => {
+      const rows = groupOrder
+        .map((group) => {
+          const c = cell.get(label + "\u0000" + group);
+          return c ? { group, videos: c.videos.size, ...(stats(c.values) as Stat) } : null;
+        })
+        .filter((x): x is { group: string; videos: number } & Stat => x !== null);
+      const base = rows.find((r) => r.group === baseline)?.mean ?? null;
+      const max = Math.max(...rows.map((r) => r.mean));
+      return { label, rows, base, max };
+    });
+  }, [filtered, groupOrder, baseline, videos]);
+
   const doExport = async () => {
     if (!inTauri) {
       toast("浏览器预览不能导出，请在应用里使用", { error: true });
@@ -72,7 +112,7 @@ export default function RecordsPage() {
     if (!path) return;
     setExporting(true);
     try {
-      const n = await api.exportXlsx(s.lib, isFiltered ? filtered.map((r) => r.id) : null, path);
+      const n = await api.exportXlsx(s.lib, isFiltered ? filtered.map((r) => r.id) : null, baseline || null, path);
       toast(`已导出 ${n} 条记录`, { action: { label: "打开", onClick: () => openFile(path).catch((e) => toast(String(e), { error: true })) } });
     } catch (e) {
       toast(String(e), { error: true });
@@ -135,48 +175,111 @@ export default function RecordsPage() {
           </div>
         ) : (
           <>
-            <div className="summary-grid">
-              {summary.map((g) => {
-                const m = splitMs(g.mean);
-                return (
-                  <button
-                    key={g.label}
-                    className={`summary-card ${labelFilter === g.label ? "on" : ""}`}
-                    onClick={() => setLabelFilter((x) => (x === g.label ? null : g.label))}
-                    title="点击只看这个标签"
-                  >
-                    <div className="sc-head">
-                      <i style={{ background: labelColor(g.label === UNNAMED ? "" : g.label) }} />
-                      <span className="sc-label">{g.label}</span>
-                      <span className="sc-count">{g.count} 次</span>
-                    </div>
-                    <div className="sc-mean">
-                      {m.int}
-                      <small>{m.dec}</small>
-                      <span>ms 平均</span>
-                    </div>
-                    <div className="sc-stats">
-                      <div>
-                        <span>中位数</span>
-                        <b>{fmtInt(g.median)}</b>
-                      </div>
-                      <div>
-                        <span>最小</span>
-                        <b>{fmtInt(g.min)}</b>
-                      </div>
-                      <div>
-                        <span>最大</span>
-                        <b>{fmtInt(g.max)}</b>
-                      </div>
-                      <div>
-                        <span>标准差</span>
-                        <b>{fmtInt(g.stddev)}</b>
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
+            <div className="view-bar">
+              <div className="seg seg-view">
+                <button className={view === "label" ? "on" : ""} onClick={() => setView("label")}>
+                  <Tag size={13} />
+                  按标签汇总
+                </button>
+                <button className={view === "group" ? "on" : ""} onClick={() => setView("group")}>
+                  <Layers size={13} />
+                  分组对比
+                </button>
+              </div>
+              {view === "group" && hasGroups && groupOrder.length > 1 && (
+                <label className="baseline">
+                  基准分组
+                  <select className="select" value={baseline} onChange={(e) => setBaseline(e.target.value)}>
+                    {groupOrder.map((g) => (
+                      <option key={g} value={g}>
+                        {g}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             </div>
+
+            {view === "label" ? (
+              <div className="summary-grid">
+                {summary.map((g) => {
+                  const m = splitMs(g.mean);
+                  return (
+                    <button
+                      key={g.label}
+                      className={`summary-card ${labelFilter === g.label ? "on" : ""}`}
+                      onClick={() => setLabelFilter((x) => (x === g.label ? null : g.label))}
+                      title="点击只看这个标签"
+                    >
+                      <div className="sc-head">
+                        <i style={{ background: labelColor(g.label === UNNAMED ? "" : g.label) }} />
+                        <span className="sc-label">{g.label}</span>
+                        <span className="sc-count">{g.count} 次</span>
+                      </div>
+                      <div className="sc-mean">
+                        {m.int}
+                        <small>{m.dec}</small>
+                        <span>ms 平均</span>
+                      </div>
+                      <div className="sc-stats">
+                        <div>
+                          <span>中位数</span>
+                          <b>{fmtInt(g.median)}</b>
+                        </div>
+                        <div>
+                          <span>最小</span>
+                          <b>{fmtInt(g.min)}</b>
+                        </div>
+                        <div>
+                          <span>最大</span>
+                          <b>{fmtInt(g.max)}</b>
+                        </div>
+                        <div>
+                          <span>标准差</span>
+                          <b>{fmtInt(g.stddev)}</b>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : !hasGroups ? (
+              <div className="panel group-empty">
+                <div className="state-icon">
+                  <Layers size={22} />
+                </div>
+                <div>
+                  <b>还没有分组</b>
+                  <p>
+                    在左侧视频列表里<b>右键视频 → 设置分组</b>（按住 {isMac ? "⌘" : "Ctrl"} 或 Shift 可以多选一起设置），
+                    比如 10 个视频分成「优化前」「优化后」各 5 个，这里就会按分组汇总每个标签的平均、中位数等，并算出和基准分组的差值。
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="panel table-wrap compare-wrap">
+                <table className="table compare">
+                  <thead>
+                    <tr>
+                      <th>标签 / 分组</th>
+                      <th className="num">视频</th>
+                      <th className="num">次数</th>
+                      <th className="col-bar">平均 (ms)</th>
+                      <th className="num">中位数</th>
+                      <th className="num">最小</th>
+                      <th className="num">最大</th>
+                      <th className="num">标准差</th>
+                      <th className="num">与基准差</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {compare.map((c) => (
+                      <CompareRows key={c.label} c={c} baseline={baseline} onPickGroup={(g) => setGroupFilter((x) => (x === g ? "" : g))} groupFilter={groupFilter} />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
             <div className="filter-bar">
               <div className="search">
@@ -185,7 +288,7 @@ export default function RecordsPage() {
               </div>
               <select className="select" value={videoFilter} onChange={(e) => setVideoFilter(e.target.value)}>
                 <option value="">全部视频</option>
-                {s.lib.videos
+                {s.videoOrder
                   .filter((v) => all.some((r) => r.videoId === v.id))
                   .map((v) => (
                     <option key={v.id} value={v.id}>
@@ -193,6 +296,16 @@ export default function RecordsPage() {
                     </option>
                   ))}
               </select>
+              {hasGroups && (
+                <select className="select" value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)}>
+                  <option value="">全部分组</option>
+                  {groupOrder.map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+              )}
               <div className="label-chips">
                 <button className={`label-chip ${labelFilter === null ? "on" : ""}`} onClick={() => setLabelFilter(null)}>
                   全部标签
@@ -218,6 +331,7 @@ export default function RecordsPage() {
                       />
                     </th>
                     <th>视频</th>
+                    {hasGroups && <th>分组</th>}
                     <th>标签</th>
                     <th className="num">耗时 (ms)</th>
                     <th className="num">帧数</th>
@@ -234,13 +348,14 @@ export default function RecordsPage() {
                       key={r.id}
                       r={r}
                       videoName={videos.get(r.videoId)!.v.name}
+                      group={hasGroups ? groupOf(videos.get(r.videoId)!.v.group) : null}
                       selected={selected.has(r.id)}
                       onSelect={() => toggleSel(r.id)}
                     />
                   ))}
                   {filtered.length === 0 && (
                     <tr>
-                      <td colSpan={10} className="table-empty">
+                      <td colSpan={hasGroups ? 11 : 10} className="table-empty">
                         没有符合条件的记录
                       </td>
                     </tr>
@@ -255,7 +370,7 @@ export default function RecordsPage() {
   );
 }
 
-function Row(props: { r: MeasureRecord; videoName: string; selected: boolean; onSelect: () => void }) {
+function Row(props: { r: MeasureRecord; videoName: string; group: string | null; selected: boolean; onSelect: () => void }) {
   const s = useStore();
   const { r } = props;
   const d = r.endMs - r.startMs;
@@ -267,6 +382,7 @@ function Row(props: { r: MeasureRecord; videoName: string; selected: boolean; on
       <td className="col-video" title={props.videoName}>
         {props.videoName}
       </td>
+      {props.group !== null && <td className="muted nowrap">{props.group}</td>}
       <td className="col-label">
         <i style={{ background: labelColor(r.label) }} />
         <input
@@ -293,5 +409,64 @@ function Row(props: { r: MeasureRecord; videoName: string; selected: boolean; on
         </button>
       </td>
     </tr>
+  );
+}
+
+type CompareRow = { group: string; videos: number } & Stat;
+
+function CompareRows(props: {
+  c: { label: string; rows: CompareRow[]; base: number | null; max: number };
+  baseline: string;
+  groupFilter: string;
+  onPickGroup: (g: string) => void;
+}) {
+  const { c } = props;
+  const color = labelColor(c.label === UNNAMED ? "" : c.label);
+  return (
+    <>
+      <tr className="cmp-label">
+        <td colSpan={9}>
+          <i style={{ background: color }} />
+          {c.label}
+        </td>
+      </tr>
+      {c.rows.map((r) => {
+        const isBase = r.group === props.baseline;
+        const diff = c.base !== null && !isBase ? r.mean - c.base : null;
+        return (
+          <tr key={r.group} className={`cmp-row ${isBase ? "base" : ""} ${props.groupFilter === r.group ? "selected" : ""}`}>
+            <td className="cmp-group">
+              <button onClick={() => props.onPickGroup(r.group)} title="点击只看这个分组的记录">
+                {r.group === UNGROUPED ? <span className="muted">{r.group}</span> : r.group}
+              </button>
+              {isBase && <span className="cmp-base">基准</span>}
+            </td>
+            <td className="num muted">{r.videos}</td>
+            <td className="num muted">{r.count}</td>
+            <td className="col-bar">
+              <div className="cmp-bar">
+                <span style={{ width: (c.max > 0 ? (r.mean / c.max) * 100 : 0) + "%", background: color }} />
+                <b>{fmt1(r.mean)}</b>
+              </div>
+            </td>
+            <td className="num">{fmt1(r.median)}</td>
+            <td className="num muted">{fmt1(r.min)}</td>
+            <td className="num muted">{fmt1(r.max)}</td>
+            <td className="num muted">{r.count > 1 ? fmt1(r.stddev) : "—"}</td>
+            <td className="num">
+              {diff === null ? (
+                <span className="muted">{isBase ? "—" : "无基准"}</span>
+              ) : (
+                <span className={`cmp-diff ${diff < 0 ? "faster" : diff > 0 ? "slower" : ""}`}>
+                  {diff > 0 ? "+" : diff < 0 ? "−" : ""}
+                  {fmt1(Math.abs(diff))}
+                  {c.base ? <small>{(diff > 0 ? "+" : diff < 0 ? "−" : "") + Math.abs((diff / c.base) * 100).toFixed(1)}%</small> : null}
+                </span>
+              )}
+            </td>
+          </tr>
+        );
+      })}
+    </>
   );
 }

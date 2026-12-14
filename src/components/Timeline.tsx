@@ -1,6 +1,12 @@
-import { useMemo, useRef, useState } from "react";
+import { type PointerEvent, useMemo, useRef, useState } from "react";
 import { MeasureRecord } from "../api";
 import { labelColor, labelOf } from "../utils";
+
+/** 时间轴上的一个标记点：待配对的起点/终点，或某条已记录区间的起点/终点 */
+export type MarkRef = { kind: "pending"; which: "start" | "end" } | { kind: "rec"; id: string; which: "start" | "end" };
+
+export const sameMark = (a: MarkRef | null, b: MarkRef | null) =>
+  !!a && !!b && a.kind === b.kind && a.which === b.which && (a.kind === "pending" || a.id === (b as { id: string }).id);
 
 const TICK_STEPS = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
 
@@ -28,11 +34,20 @@ export default function Timeline(props: {
   activeId?: string | null;
   onSeek: (frame: number) => void;
   onRecordClick: (r: MeasureRecord) => void;
+  /** 选中的标记点 */
+  selected: MarkRef | null;
+  /** 按下标记点（选中） */
+  onMarkPick: (m: MarkRef) => void;
+  /** 拖动标记点：drop=false 表示拖动中，true 表示松手 */
+  onMarkDrag: (m: MarkRef, frame: number, drop: boolean) => void;
+  /** 点了轨道空白处 */
+  onTrackDown?: () => void;
 }) {
   const { pts, cur, start, end } = props;
   const trackRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<{ x: number; frame: number } | null>(null);
   const dragging = useRef(false);
+  const markDrag = useRef<{ m: MarkRef; x: number; moved: boolean; frame: number } | null>(null);
 
   const t0 = pts[0] ?? 0;
   const last = pts[pts.length - 1] ?? 0;
@@ -66,6 +81,44 @@ export default function Timeline(props: {
     return { frame: lo, x: clientX - rect.left };
   };
 
+  /** 标记点的拖动手柄 */
+  const grab = (m: MarkRef) => ({
+    onPointerDown: (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      markDrag.current = { m, x: e.clientX, moved: false, frame: -1 };
+      props.onMarkPick(m);
+    },
+    onPointerMove: (e: PointerEvent) => {
+      const d = markDrag.current;
+      if (!d) return;
+      e.stopPropagation();
+      if (!d.moved && Math.abs(e.clientX - d.x) < 3) return;
+      d.moved = true;
+      const { frame, x } = frameFromX(e.clientX);
+      setHover({ frame, x });
+      if (frame !== d.frame) {
+        d.frame = frame;
+        props.onMarkDrag(m, frame, false);
+      }
+    },
+    onPointerUp: (e: PointerEvent) => {
+      const d = markDrag.current;
+      markDrag.current = null;
+      if (!d) return;
+      e.stopPropagation();
+      if (d.moved && d.frame >= 0) props.onMarkDrag(m, d.frame, true);
+    },
+    onPointerCancel: () => {
+      const d = markDrag.current;
+      markDrag.current = null;
+      if (d?.moved && d.frame >= 0) props.onMarkDrag(m, d.frame, true);
+    },
+  });
+  const isSel = (m: MarkRef) => sameMark(props.selected, m);
+
   const fmtTick = (t: number) => (ticks.step < 1 ? t.toFixed(ticks.step < 0.1 ? 2 : 1) + "s" : Math.round(t) + "s");
 
   const rs = start !== null && end !== null ? Math.min(start, end) : null;
@@ -95,6 +148,7 @@ export default function Timeline(props: {
         onPointerDown={(e) => {
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
           dragging.current = true;
+          props.onTrackDown?.();
           props.onSeek(frameFromX(e.clientX).frame);
         }}
         onPointerMove={(e) => {
@@ -104,20 +158,32 @@ export default function Timeline(props: {
         }}
         onPointerUp={() => (dragging.current = false)}
         onPointerCancel={() => (dragging.current = false)}
-        onPointerLeave={() => setHover(null)}
+        onPointerLeave={() => !markDrag.current && setHover(null)}
       >
         <div className="tl-rail" />
         {/* 已记录的区间：起点和终点在轨道上留下彩色刻度，高亮的那一段显示完整区间和旗标 */}
         {laid.map(({ r, s, e }) => {
           const color = labelColor(r.label);
           const active = props.activeId === r.id;
+          const ms: MarkRef = { kind: "rec", id: r.id, which: r.startFrame <= r.endFrame ? "start" : "end" };
+          const me: MarkRef = { kind: "rec", id: r.id, which: ms.which === "start" ? "end" : "start" };
           return (
             <div key={r.id} className={`tl-saved ${active ? "active" : ""}`}>
               {active && <div className="tl-saved-range" style={{ left: pct(s) + "%", width: pct(e) - pct(s) + "%", background: color }} />}
-              <div className="tl-tick" style={{ left: pct(s) + "%", background: color }}>
+              <div
+                className={`tl-tick ${isSel(ms) ? "selected" : ""}`}
+                style={{ left: pct(s) + "%", background: color }}
+                title={`${labelOf(r.label)} · 起点（可拖动，Delete 删除这条记录）`}
+                {...grab(ms)}
+              >
                 {active && <span style={{ background: color }}>起</span>}
               </div>
-              <div className="tl-tick" style={{ left: pct(e) + "%", background: color }}>
+              <div
+                className={`tl-tick ${isSel(me) ? "selected" : ""}`}
+                style={{ left: pct(e) + "%", background: color }}
+                title={`${labelOf(r.label)} · 终点（可拖动，Delete 删除这条记录）`}
+                {...grab(me)}
+              >
                 {active && <span style={{ background: color }}>终</span>}
               </div>
             </div>
@@ -128,12 +194,22 @@ export default function Timeline(props: {
         )}
         <div className="tl-progress" style={{ width: pct(cur) + "%" }} />
         {start !== null && (
-          <div className="tl-mark start" style={{ left: pct(start) + "%" }}>
+          <div
+            className={`tl-mark start ${isSel({ kind: "pending", which: "start" }) ? "selected" : ""}`}
+            style={{ left: pct(start) + "%" }}
+            title="起点（可拖动，Delete 删除）"
+            {...grab({ kind: "pending", which: "start" })}
+          >
             <span>起</span>
           </div>
         )}
         {end !== null && (
-          <div className="tl-mark end" style={{ left: pct(end) + "%" }}>
+          <div
+            className={`tl-mark end ${isSel({ kind: "pending", which: "end" }) ? "selected" : ""}`}
+            style={{ left: pct(end) + "%" }}
+            title="终点（可拖动，Delete 删除）"
+            {...grab({ kind: "pending", which: "end" })}
+          >
             <span>终</span>
           </div>
         )}

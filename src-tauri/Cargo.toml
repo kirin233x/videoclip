@@ -3,7 +3,7 @@ members = [".", "core"]
 
 [package]
 name = "videoclip"
-version = "0.1.0"
+version = "0.2.0"
 description = "VideoClip - 启动录屏逐帧测量耗时"
 authors = ["kirin233x"]
 edition = "2021"

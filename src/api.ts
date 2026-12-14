@@ -26,6 +26,8 @@ export interface VideoEntry {
   /** 转码后用于显示的视频 */
   playPath?: string | null;
   name: string;
+  /** 分组（例如「优化前」「优化后」），空表示未分组 */
+  group?: string;
   addedAt: number;
 }
 
@@ -138,8 +140,8 @@ export const api = {
   toolsStatus: (): Promise<Tools> => (inTauri ? invoke("tools_status") : Promise.resolve({ ffmpeg: null, ffprobe: null })),
   transcodeVideo: (path: string): Promise<string> =>
     inTauri ? invoke("transcode_video", { path }) : Promise.reject(new Error("浏览器预览不支持转码")),
-  exportXlsx: (library: Library, ids: string[] | null, path: string): Promise<number> =>
-    invoke("export_xlsx", { library, ids, tzOffsetMin: -new Date().getTimezoneOffset(), path }),
+  exportXlsx: (library: Library, ids: string[] | null, baseline: string | null, path: string): Promise<number> =>
+    invoke("export_xlsx", { library, ids, baseline, tzOffsetMin: -new Date().getTimezoneOffset(), path }),
 };
 
 export async function pickVideos(): Promise<string[]> {

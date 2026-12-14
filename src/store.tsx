@@ -35,6 +35,11 @@ interface Store {
   removeVideo: (id: string) => void;
   relocateVideo: (id: string, path: string) => void;
   setPlayPath: (id: string, playPath: string | null) => void;
+  /** 已有的分组名（按视频列表里第一次出现的顺序，不含未分组） */
+  groups: string[];
+  /** 视频按分组排好的顺序（侧栏显示顺序，未分组在最后） */
+  videoOrder: VideoEntry[];
+  setVideoGroup: (ids: string[], group: string) => void;
   addRecord: (r: Omit<MeasureRecord, "id" | "createdAt">) => MeasureRecord;
   updateRecord: (id: string, patch: Partial<MeasureRecord>) => void;
   deleteRecords: (ids: string[]) => void;
@@ -233,6 +238,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [update],
   );
 
+  const groups = useMemo(() => {
+    const out: string[] = [];
+    for (const v of lib.videos) {
+      const g = (v.group ?? "").trim();
+      if (g && !out.includes(g)) out.push(g);
+    }
+    return out;
+  }, [lib.videos]);
+
+  const videoOrder = useMemo(() => {
+    const rank = (v: VideoEntry) => {
+      const g = (v.group ?? "").trim();
+      return g ? groups.indexOf(g) : groups.length;
+    };
+    return lib.videos.map((v, i) => ({ v, i })).sort((a, b) => rank(a.v) - rank(b.v) || a.i - b.i).map((x) => x.v);
+  }, [lib.videos, groups]);
+
+  const setVideoGroup = useCallback(
+    (ids: string[], group: string) => {
+      const set = new Set(ids);
+      const g = group.trim();
+      update((l) => ({ ...l, videos: l.videos.map((v) => (set.has(v.id) ? { ...v, group: g } : v)) }));
+    },
+    [update],
+  );
+
   // ------------------------------------------------------------ 记录
   const addRecord = useCallback(
     (r: Omit<MeasureRecord, "id" | "createdAt">) => {
@@ -298,6 +329,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       removeVideo,
       relocateVideo,
       setPlayPath,
+      groups,
+      videoOrder,
+      setVideoGroup,
       addRecord,
       updateRecord,
       deleteRecords,
@@ -306,7 +340,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       focus,
       focusRecord,
     }),
-    [lib, loaded, settings, saveSettings, route, selectedId, probes, probe, tools, importPaths, removeVideo, relocateVideo, setPlayPath, addRecord, updateRecord, deleteRecords, marks, setMarks, focus, focusRecord],
+    [lib, loaded, settings, saveSettings, route, selectedId, probes, probe, tools, importPaths, removeVideo, relocateVideo, setPlayPath, groups, videoOrder, setVideoGroup, addRecord, updateRecord, deleteRecords, marks, setMarks, focus, focusRecord],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

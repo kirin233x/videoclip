@@ -25,6 +25,8 @@ pub struct VideoEntry {
     /// 转码后用于显示的视频（只在原视频无法播放时才有）
     pub play_path: Option<String>,
     pub name: String,
+    /// 分组（例如「优化前」「优化后」），空字符串表示未分组
+    pub group: String,
     pub added_at: i64,
 }
 
