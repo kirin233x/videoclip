@@ -1,6 +1,6 @@
 [package]
 name = "videoclip-core"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "VideoClip 核心：读取视频帧时间表、记录存储、导出 Excel"
 

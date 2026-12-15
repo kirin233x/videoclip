@@ -3,7 +3,7 @@ members = [".", "core"]
 
 [package]
 name = "videoclip"
-version = "0.2.0"
+version = "0.2.1"
 description = "VideoClip - 启动录屏逐帧测量耗时"
 authors = ["kirin233x"]
 edition = "2021"
@@ -28,5 +28,7 @@ tauri-plugin-opener = "2"
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+# 不能用 panic = "abort"：macOS 上 wry 用 objc2::exception::catch 接住 WKURLSchemeTask 抛出的
+# Objective-C 异常（视频快速 seek 时请求被 WebKit 取消，再回应就会抛 "task has already been stopped"），
+# abort 模式下异常无法穿过 Rust 栈帧回到 @try，整个应用会直接崩溃。
 strip = true
